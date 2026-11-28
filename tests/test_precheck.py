@@ -55,6 +55,21 @@ def test_config_ok_has_no_problems(tmp_path):
     assert P.config_problems(base_cfg(tmp_path)) == []
 
 
+def test_nonstandard_resolution_warns_but_does_not_block(tmp_path, monkeypatch):
+    """config 写了非 1920x1080@30 时必须警告：渲染管线不会跟着改。"""
+    cfg = base_cfg(tmp_path)
+    cfg["video"]["width"] = 1280
+    cfg["video"]["height"] = 720
+    (tmp_path / "bgm").mkdir()
+    (tmp_path / "bgm" / "a.mp3").write_bytes(b"x")
+    monkeypatch.setenv("ZHIPU_API_KEY", "k1")
+    monkeypatch.setenv("PEXELS_API_KEY", "k2")
+    pc = P.run_precheck(cfg, tmp_path, probe_services=False)
+    assert pc.ok, pc.summary()
+    spec = [r for r in pc.warnings if r.name == "video.spec"]
+    assert spec and "1280x720" in spec[0].detail
+
+
 def test_full_precheck_ok(tmp_path, monkeypatch):
     cfg = base_cfg(tmp_path)
     (tmp_path / "bgm").mkdir()

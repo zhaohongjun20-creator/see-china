@@ -134,6 +134,37 @@ def test_cosy_env_missing_raises(monkeypatch, tmp_path):
         N.synth_cosy_batch([{"text": "t"}], str(tmp_path), {})
 
 
+def test_cosy_interpreter_finds_posix_venv(tmp_path, monkeypatch):
+    """Linux/macOS 的 .venv/bin/python 必须能接管，不能只认 Scripts/python.exe。"""
+    root = tmp_path / "cosyvoice"
+    py = root / ".venv" / "bin" / "python"
+    py.parent.mkdir(parents=True)
+    py.write_text("#!/bin/sh\n")
+    cli = root / "synth_cli.py"
+    cli.write_text("# cli\n")
+    win = root / ".venv" / "Scripts" / "python.exe"  # 不创建
+    monkeypatch.setattr(N, "_COSY_PY", win)
+    monkeypatch.setattr(N, "_COSY_CLI", cli)
+    monkeypatch.setattr(N, "_COSY_ROOT", root)
+    manifest = tmp_path / "_jobs.json"
+    monkeypatch.setattr(N, "_COSY_MANIFEST", manifest)
+    assert N.cosy_interpreter() == py
+    assert N.cosy_env_ready() is True
+
+    def fake_run(cmd, **kw):
+        assert cmd[0] == str(py)
+        jobs = json.loads(manifest.read_text(encoding="utf-8"))["jobs"]
+        for j in jobs:
+            Path(j["out"]).write_bytes(b"x")
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(N.subprocess, "run", fake_run)
+    out = tmp_path / "wavs"
+    out.mkdir()
+    paths = N.synth_cosy_batch([{"text": "hello"}], str(out), {"mode": "zero_shot"})
+    assert paths[0].endswith("sec_00.wav")
+
+
 def test_cosy_env_ready(tmp_path, monkeypatch):
     py, cli = tmp_path / "python.exe", tmp_path / "cli.py"
     py.write_text("")

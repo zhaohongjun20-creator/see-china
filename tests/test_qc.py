@@ -99,6 +99,8 @@ def test_run_qc_passes_good_episode(good_episode):
                             spec=(320, 240, 30))
     errs = [r for r in results if not r["ok"] and r["severity"] == "error"]
     assert ok, errs
+    file_row = next(r for r in results if r["check"] == "file")
+    assert "MB" in file_row["detail"]
 
 
 def test_run_qc_flags_duration_mismatch(good_episode):

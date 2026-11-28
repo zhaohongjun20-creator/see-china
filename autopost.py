@@ -10,11 +10,13 @@
 CLI：
     python autopost.py                     # 产出一期（自动跳过已完成选题，断点续跑）
     python autopost.py 3                   # 指定主题序号
+    python autopost.py 3 --redo            # 重置该选题并重新制作
     python autopost.py run --no-services   # 跳过外网连通性检查（离线/CI）
     python autopost.py status              # 选题与任务状态总览
-    python autopost.py redo 3              # 重置某选题（清零失败计数）重新制作
+    python autopost.py redo 3              # 只把选题重置为 pending（不制作）
+    python autopost.py review-job <id>     # 只查看问题清单
     python autopost.py review-job <id> --approve|--reject   # 人工审核裁决
-    python autopost.py mark-published 3    # 人工上传成功后回写状态
+    python autopost.py mark-published 3    # 人工上传成功后回写状态（仅 ready）
 
 产出：data/jobs/<job_id>/final.mp4 + cover.jpg + final.srt + upload_info.txt
 """
@@ -43,7 +45,7 @@ from src import review as review_mod
 from src import script as script_mod
 from src import section_clip
 from src import slideshow
-from src.store import GENERATING, Store
+from src.store import FAILED, GENERATING, PUBLISHED, READY, REVIEW, Store
 
 BASE = Path(__file__).resolve().parent
 DATA_DIR = BASE / "data"
@@ -65,6 +67,63 @@ def load_config() -> dict:
     import yaml
     with open(BASE / "config.yaml", encoding="utf-8") as f:
         return yaml.safe_load(f)
+
+
+def topic_by_index(cfg: dict, index: int) -> str | None:
+    """1-based 选题序号。0 和负数不能落到 topics[-1]（那会悄悄改掉最后一条）。"""
+    topics = cfg.get("topics") or []
+    if isinstance(index, bool) or not isinstance(index, int) or not 1 <= index <= len(topics):
+        logging.getLogger("cli").error(
+            "topic index %s out of range 1..%d", index, len(topics))
+        return None
+    return topics[index - 1]
+
+
+def stored_review_decision(mf) -> str | None:
+    """已完成的审核阶段记下的决策。
+
+    决策写在两处：阶段记录 `stages.review.decision`，以及审核载荷
+    `review.decision`。续跑必须两处都看——早期只写了载荷，阶段上没有
+    decision，如果只看阶段就会把已经通过的审核再打一遍。
+    阶段不是 done（失败 / 还在跑）时返回 None，调用方应重新审核。
+    """
+    st = (mf.data.get("stages") or {}).get("review") or {}
+    top = mf.data.get("review")
+    if not isinstance(top, dict):
+        top = {}
+    if st.get("status") != "done":
+        return None
+    return st.get("decision") or top.get("decision")
+
+
+def review_job_hint(topic: str) -> str:
+    """给出该选题最新任务的 review-job 命令；没有任务目录时退回 status。"""
+    ids = [j.dir.name for j in jobman.all_jobs(JOBS_DIR)
+           if j.manifest.data.get("topic") == topic]
+    if not ids:
+        return "python autopost.py status"
+    job_id = ids[-1]
+    return (f"python autopost.py review-job {job_id}\n"
+            f"    python autopost.py review-job {job_id} --approve|--reject")
+
+
+def topics_with_status(store: Store, topics: list, status: str) -> list:
+    out = []
+    for topic in topics:
+        row = store.topic_row(topic)
+        if row and row["status"] == status:
+            out.append(topic)
+    return out
+
+
+def neural_tts_available(rows: list, cfg: dict) -> bool:
+    """至少一路可上线的配音。SAPI 只在 Windows 且显式放行时算数。"""
+    ok = {"edge-tts": "ok", "piper": "ok", "cosyvoice2": "ready"}
+    for name, status, _note in rows:
+        if ok.get(name) == status:
+            return True
+    narr = cfg.get("narrator") or {}
+    return bool(narr.get("allow_sapi_fallback")) and os.name == "nt"
 
 
 class HumanReviewRequired(Exception):
@@ -140,19 +199,26 @@ def run(topic_index: int | None = None, redo: bool = False,
     with locks.InstanceLock(DATA_DIR / "autopost.lock"):
         # ③ 选题（默认跳过已完成；失败未超上限的可重试）
         if topic_index is not None:
-            if not 1 <= topic_index <= len(topics):
-                log.error("topic index %d out of range 1..%d",
-                          topic_index, len(topics))
+            topic = topic_by_index(cfg, topic_index)
+            if topic is None:
                 return 1
-            topic = topics[topic_index - 1]
             if redo:
                 store.reset_topic(topic)
                 log.info("topic reset to pending: %s", topic)
         else:
             cands = store.pending_topics(topics, cfg.get("max_retries", 3))
             if not cands:
+                waiting = topics_with_status(store, topics, REVIEW)
+                if waiting:
+                    lines = [f"{len(waiting)} topic(s) waiting for human review "
+                             f"(not finished, exit 2):"]
+                    for t in waiting:
+                        lines.append(f"  - {t}")
+                        lines.append(f"    {review_job_hint(t)}")
+                    log.error("\n".join(lines))
+                    return 2
                 log.warning("主题池已全部做完（或失败重试耗尽），请在 config.yaml 补充；"
-                            "redo <序号> 可重置失败选题")
+                            "python autopost.py <序号> --redo 可重置失败选题并重新制作")
                 return 0
             topic = random.choice(cands)
 
@@ -166,6 +232,16 @@ def run(topic_index: int | None = None, redo: bool = False,
             if row and row["status"] == GENERATING:
                 store.reclaim_stuck(topic)   # 崩溃残留；已持锁，安全
                 log.info("reclaimed stuck topic: %s", topic)
+            elif row and row["status"] == REVIEW:
+                log.error("topic is waiting for human review: %s\n  %s",
+                          topic, review_job_hint(topic))
+                return 2
+            elif (row and row["status"] == FAILED
+                  and row["retries"] >= cfg.get("max_retries", 3)):
+                log.info("topic retries exhausted: %s — "
+                         "produce again with: python autopost.py <序号> --redo",
+                         topic)
+                return 0
             else:
                 log.info("topic not claimable (done/exhausted/in-flight): %s",
                          topic)
@@ -174,7 +250,8 @@ def run(topic_index: int | None = None, redo: bool = False,
 
         try:
             return _produce(topic, cfg, store, zhipu, pex)
-        except HumanReviewRequired:
+        except HumanReviewRequired as e:
+            log.error("%s", e)
             return 2
         except Exception as e:
             log.error("production failed: %s", e)
@@ -521,9 +598,9 @@ def _produce(topic: str, cfg: dict, store: Store, zhipu: str, pex: str) -> int:
 
     # ── 阶段 7：内容审核（异常不放行；high 级问题等人工裁决） ──
     def review_done():
-        st = mf.stage("review")
-        return st.get("status") == "done" and st.get("decision") in (
-            "ready", "approved")
+        # human 也算“这一阶段已经做完”：续跑只停下来等裁决，不再打审核模型。
+        # 否则打包失败后的续跑会重新审核，可能把已经 pass 的成片改判。
+        return stored_review_decision(mf) in ("ready", "approved", "human")
 
     def do_review():
         rev_cfg = cfg.get("review") or {}
@@ -537,6 +614,9 @@ def _produce(topic: str, cfg: dict, store: Store, zhipu: str, pex: str) -> int:
         mf.set("review", {"status": result["status"], "decision": decision,
                           "issues": result["issues"],
                           "deterministic_issues": result["deterministic_issues"]})
+        # 决策同时写在阶段记录上，续跑不用只靠顶层载荷。
+        mf.stage("review")["decision"] = decision
+        mf.save()
         ledger.record("review", "review", model=rev_cfg.get(
             "model", cfg["copywriter"]["model"]), status=result["status"],
             issues=len(result["issues"]))
@@ -550,13 +630,16 @@ def _produce(topic: str, cfg: dict, store: Store, zhipu: str, pex: str) -> int:
             store.mark_review(topic, doc["title"])
             raise HumanReviewRequired(
                 f"review flagged → awaiting human decision. "
+                f"查看：python autopost.py review-job {job.dir.name}\n"
                 f"裁决：python autopost.py review-job {job.dir.name} --approve|--reject")
 
     stage("review", review_done, do_review)
-    # 之前已裁决过 human（stage done 但 decision=human）→ 再次提示，不进打包
-    if mf.stage("review").get("decision") == "human":
+    # 之前已停在 human（阶段 done）→ 再次提示，不进打包，也不再调用审核模型
+    if stored_review_decision(mf) == "human":
+        store.mark_review(topic, doc.get("title", ""))
         raise HumanReviewRequired(
             f"review still awaiting human decision. "
+            f"查看：python autopost.py review-job {job.dir.name}\n"
             f"裁决：python autopost.py review-job {job.dir.name} --approve|--reject")
 
     # ── 阶段 8：上传素材包（upload_info 供人工上传海外平台） ──
@@ -592,8 +675,11 @@ def cmd_status():
     store = Store(str(DATA_DIR / "topics.db"))
     print("== topics ==")
     for r in store.all_topic_rows():
-        extra = f" fail={r['fail_stage']}: {r['fail_reason'][:80]}" \
-            if r["status"] == "failed" else ""
+        if r["status"] == "failed":
+            extra = (f" fail={r['fail_stage'] or ''}: "
+                     f"{(r['fail_reason'] or '')[:80]}")
+        else:
+            extra = ""
         print(f"  [{r['status']:>10}] {r['topic'][:52]:<52} "
               f"retries={r['retries']}{extra}")
     print("== jobs ==")
@@ -606,19 +692,30 @@ def cmd_status():
     return 0
 
 
-def cmd_review_job(job_id: str, approve: bool) -> int:
+def cmd_review_job(job_id: str, approve: bool | None) -> int:
+    """approve=True 放行，False 打回，None 只打印问题清单。"""
     job = jobman.load_job(JOBS_DIR, job_id)
     if not job:
         print(f"job not found: {job_id}")
         return 1
     mf = job.manifest
     rev = mf.data.get("review") or {}
+    if not isinstance(rev, dict):
+        rev = {}
     print("Review issues:")
-    for it in rev.get("issues", []):
+    issues = rev.get("issues") or []
+    if not issues:
+        print("  (no issues recorded)")
+    for it in issues:
         print(f"  [{it.get('severity')}] section {it.get('section')}: "
               f"{it.get('issue')} (source needed: {it.get('needs_source')})")
         if it.get("suggestion"):
             print(f"      suggestion: {it['suggestion']}")
+    if approve is None:
+        print("No decision. Re-run with --approve or --reject.")
+        print(f"  python autopost.py review-job {job_id} --approve")
+        print(f"  python autopost.py review-job {job_id} --reject")
+        return 0
     store = Store(str(DATA_DIR / "topics.db"))
     topic = mf.data["topic"]
     if not approve:
@@ -626,13 +723,28 @@ def cmd_review_job(job_id: str, approve: bool) -> int:
         mf.stage_fail("review", "rejected by human review", retryable=False)
         print("REJECTED — topic marked failed.")
         return 0
-    # 批准：补完 package 阶段（成片与封面已在任务目录中）
+    # 批准：补完 package 阶段（成片与封面已在任务目录中）。
+    # 质检没过或成片不在，不能标 ready。
+    qc_status = ((mf.data.get("stages") or {}).get("qc") or {}).get("status")
+    if qc_status != "done" or not job.final.is_file():
+        print("REFUSED — QC has not passed or final.mp4 is missing.")
+        return 1
+    if not job.script_json.is_file():
+        print("REFUSED — script.json is missing.")
+        return 1
     cfg = load_config()
     doc = json.loads(job.script_json.read_text(encoding="utf-8"))
+    records = []
+    for i in range(len(doc["sections"])):
+        rec = (mf.data.get("sections") or {}).get(str(i), {}).get("material")
+        if not rec:
+            print(f"REFUSED — section {i} has no material record.")
+            return 1
+        records.append(rec)
     rev["decision"] = "approved"
+    mf.data["review"] = rev
     mf.stage("review").update({"status": "done", "decision": "approved"})
     mf.save()
-    records = [mf.section(i)["material"] for i in range(len(doc["sections"]))]
     info = build_upload_info(doc, records, cfg)
     job.upload_info.write_text(info, encoding="utf-8")
     mf.set("outputs", {"final": str(job.final), "cover": str(job.cover),
@@ -666,7 +778,8 @@ def tts_report(cfg: dict) -> list:
                          "本地大模型批量合成（质量最优；优先接管，首次加载较慢）"))
         else:
             rows.append(("cosyvoice2", "missing:env",
-                         f"环境缺失（{narrator._COSY_PY}），将自动降级逐段链路"))
+                         f"环境缺失（找过 {narrator._COSY_PY} 与同级 "
+                         f"bin/python），将自动降级逐段链路"))
     zhipu_key = bool(os.environ.get("ZHIPU_API_KEY"))
     rows.append(("zhipu cogtts", "key-set" if zhipu_key else "key-missing",
                  "付费大模型 TTS，与讲稿共用 ZHIPU_API_KEY"
@@ -675,7 +788,11 @@ def tts_report(cfg: dict) -> list:
 
 
 def cmd_doctor(check_services: bool = True) -> int:
-    """一键体检：precheck + TTS 链路真实探针。填完 .env 后先跑这个再生产。"""
+    """一键体检：precheck + TTS 链路真实探针。填完 .env 后先跑这个再生产。
+
+    启动检查失败，或神经配音一路都不可用时返回 1。后者如果放行，
+    生产会在配音阶段被质量闸门停掉，doctor 却告诉操作者可以开始。
+    """
     load_dotenv(BASE / ".env")                 # 与 run() 一致：先加载 .env 再体检
     cfg = load_config()
     pc = precheck.run_precheck(cfg, BASE,
@@ -685,15 +802,24 @@ def cmd_doctor(check_services: bool = True) -> int:
     print("== 启动检查 ==")
     print(pc.summary())
     print("== TTS 后端探测（不消耗任何付费额度）==")
-    for name, status, note in tts_report(cfg):
+    rows = tts_report(cfg)
+    for name, status, note in rows:
         print(f"  {name:<12}: {status:<14} {note}")
+    tts_ok = neural_tts_available(rows, cfg)
     print("== 结论 ==")
     if not pc.ok:
         print("  生成无法开始：先解决上面的 ERROR（补 .env / config / BGM 曲库）")
-        return 1
-    print("  可以开始生产：python autopost.py")
-    print("  配音承担顺序：cosyvoice2(若就绪) → 配置后端 → piper 本地兜底")
-    return 0
+    if not tts_ok:
+        print("  配音质量闸门：cosyvoice2、edge-tts、piper 都不可用。"
+              "现在开跑会在配音阶段停线。先修好至少一路神经音色。")
+    elif not any(name in ("edge-tts", "piper", "cosyvoice2") and status in ("ok", "ready")
+                 for name, status, _note in rows):
+        print("  警告：只有 SAPI 机械音可用（已显式放行）。成片会强制人工审核。")
+    if pc.ok and tts_ok:
+        print("  可以开始生产：python autopost.py")
+        print("  配音承担顺序：cosyvoice2(若就绪) → 配置后端 → piper 本地兜底")
+        return 0
+    return 1
 
 
 def main():
@@ -711,11 +837,11 @@ def main():
     run_p.add_argument("--no-services", action="store_true",
                        help="跳过外网连通性检查")
     sub.add_parser("status", help="show topics & jobs")
-    redo_p = sub.add_parser("redo", help="reset topic & retry")
+    redo_p = sub.add_parser("redo", help="reset topic to pending (does not produce)")
     redo_p.add_argument("topic", type=int)
-    rj = sub.add_parser("review-job", help="human review decision")
+    rj = sub.add_parser("review-job", help="show or decide a human review")
     rj.add_argument("job_id")
-    g = rj.add_mutually_exclusive_group(required=True)
+    g = rj.add_mutually_exclusive_group(required=False)
     g.add_argument("--approve", action="store_true")
     g.add_argument("--reject", action="store_true")
     mp = sub.add_parser("mark-published", help="manual upload done")
@@ -730,20 +856,42 @@ def main():
     if args.cmd == "status":
         return cmd_status()
     if args.cmd == "redo":
-        store = Store(str(DATA_DIR / "topics.db"))
         cfg = load_config()
-        topic = cfg["topics"][args.topic - 1]
-        store.reset_topic(topic)
-        log.info("reset: %s", topic)
+        topic = topic_by_index(cfg, args.topic)
+        if topic is None:
+            return 1
+        store = Store(str(DATA_DIR / "topics.db"))
+        if store.reset_topic(topic):
+            log.info("reset to pending (not produced): %s", topic)
+        else:
+            log.info("no stored row; already pending: %s", topic)
+        log.info("produce with: python autopost.py %s --redo", args.topic)
         return 0
     if args.cmd == "review-job":
-        return cmd_review_job(args.job_id, args.approve)
+        if args.approve:
+            choice = True
+        elif args.reject:
+            choice = False
+        else:
+            choice = None
+        return cmd_review_job(args.job_id, choice)
     if args.cmd == "doctor":
         return cmd_doctor(check_services=not getattr(args, "no_services", False))
     if args.cmd == "mark-published":
-        store = Store(str(DATA_DIR / "topics.db"))
         cfg = load_config()
-        topic = cfg["topics"][args.topic - 1]
+        topic = topic_by_index(cfg, args.topic)
+        if topic is None:
+            return 1
+        store = Store(str(DATA_DIR / "topics.db"))
+        row = store.topic_row(topic)
+        status = row["status"] if row else None
+        if status == PUBLISHED:
+            log.info("already published: %s", topic)
+            return 0
+        if status != READY:
+            log.error("mark-published only applies to a ready episode "
+                      "(current status: %s)", status or "not started")
+            return 1
         store.mark_published(topic)
         log.info("published: %s", topic)
         return 0

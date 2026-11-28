@@ -26,10 +26,26 @@ _piper_voice = None
 
 # CosyVoice2 本地大模型（Apache-2.0，质量第一梯队；环境在 ../cosyvoice，
 # 与 bili-history 共享；批量清单用独立文件名，避免两个产线互相覆盖）
+# _COSY_PY 是 Windows venv 布局。Linux/macOS 的解释器在同级 .venv/bin/，
+# 由 cosy_interpreter() 解析，避免 Linux 上永远判环境缺失。
 _COSY_ROOT = Path(__file__).resolve().parent.parent.parent / "cosyvoice"
 _COSY_PY = _COSY_ROOT / ".venv" / "Scripts" / "python.exe"
 _COSY_CLI = _COSY_ROOT / "synth_cli.py"
 _COSY_MANIFEST = _COSY_ROOT / "_jobs_seechina.json"
+
+
+def cosy_interpreter() -> Path | None:
+    """CosyVoice 虚拟环境的 Python。
+
+    Windows 是 `.venv/Scripts/python.exe`（`_COSY_PY`）。同一虚拟环境在
+    Linux/macOS 上是 `.venv/bin/python`。测试可以把 `_COSY_PY` 指到替身文件，
+    POSIX 路径按那个替身的 `.venv` 目录推导，不会去扫仓库外的真实环境。
+    """
+    venv = _COSY_PY.parent.parent
+    for candidate in (_COSY_PY, venv / "bin" / "python3", venv / "bin" / "python"):
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def synth_cosy_batch(sections: list, out_dir: str, cosy: dict,
@@ -41,7 +57,8 @@ def synth_cosy_batch(sections: list, out_dir: str, cosy: dict,
     - mode=instruct2 + prompt_wav + instruct: 参考音频 + 英文纪录片风格指令
     - mode=zero_shot + spk: 预注册音色 ID
     """
-    if not (_COSY_PY.exists() and _COSY_CLI.exists()):
+    py = cosy_interpreter()
+    if py is None or not _COSY_CLI.is_file():
         raise RuntimeError(f"cosyvoice env missing: {_COSY_PY}")
     if cosy.get("mode", "zero_shot") == "instruct2":
         base = {"mode": "instruct2",
@@ -55,7 +72,7 @@ def synth_cosy_batch(sections: list, out_dir: str, cosy: dict,
             for i, s in zip(idxs, sections)]  # 必须绝对路径：子进程 cwd 在 cosyvoice 目录
     _COSY_MANIFEST.write_text(json.dumps({"jobs": jobs}, ensure_ascii=False),
                               encoding="utf-8")
-    r = subprocess.run([str(_COSY_PY), str(_COSY_CLI), str(_COSY_MANIFEST)],
+    r = subprocess.run([str(py), str(_COSY_CLI), str(_COSY_MANIFEST)],
                        capture_output=True, text=True, timeout=3600,
                        cwd=str(_COSY_ROOT))
     outs = [j["out"] for j in jobs]
@@ -67,7 +84,7 @@ def synth_cosy_batch(sections: list, out_dir: str, cosy: dict,
 
 
 def cosy_env_ready() -> bool:
-    return _COSY_PY.exists() and _COSY_CLI.exists()
+    return cosy_interpreter() is not None and _COSY_CLI.is_file()
 
 
 def _synth_piper(text: str, out_path: str) -> str:

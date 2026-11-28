@@ -29,6 +29,17 @@ def test_packaged_job_not_resumable(tmp_path):
     assert jobman.find_resumable(tmp_path, "T", "h") is None
 
 
+def test_human_reject_is_not_resumable(tmp_path):
+    """人工打回的任务不能被下一次领取续跑，否则模型 pass 会盖掉否决。"""
+    j = jobman.new_job(tmp_path, "T", CFG, "h")
+    j.manifest.stage_fail("review", "rejected by human review", retryable=False)
+    assert jobman.find_resumable(tmp_path, "T", "h") is None
+    # 审核通道故障仍然续跑
+    j.manifest.stage_fail("review", "review channel unavailable", retryable=True)
+    again = jobman.find_resumable(tmp_path, "T", "h")
+    assert again is not None and again.dir == j.dir
+
+
 def test_stage_lifecycle_and_first_unfinished(tmp_path):
     j = jobman.new_job(tmp_path, "T", CFG, "h")
     m = j.manifest

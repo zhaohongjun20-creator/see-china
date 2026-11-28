@@ -259,6 +259,15 @@ def run_precheck(cfg: dict, project_dir, pexels_key: str = "", zhipu_key: str = 
         pc.results.append(r)
     for r in check_config(cfg):
         pc.results.append(r)
+    # 渲染与合成把 1920x1080@30 写死在 section_clip / slideshow 里。
+    # config.yaml 改分辨率不会改变成片，QC 却按配置比对，会在花完全部额度后拦截。
+    vc = cfg.get("video") or {}
+    spec = (vc.get("width"), vc.get("height"), vc.get("fps"))
+    if all(isinstance(x, int) and x > 0 for x in spec) and spec != (1920, 1080, 30):
+        pc.add("video.spec", False, "warning",
+               "renderer is hardcoded to 1920x1080@30; "
+               f"config says {spec[0]}x{spec[1]}@{spec[2]}. "
+               "QC compares against config and will reject the file")
     for r in check_paths(cfg, Path(project_dir)):
         pc.results.append(r)
     # Key 缺失时不再发外网请求（env 检查已经报错，连通性无意义）

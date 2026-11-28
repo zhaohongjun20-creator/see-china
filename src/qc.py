@@ -71,7 +71,7 @@ def check_file(final: Path, results):
     if size <= 0:
         _add(results, "file", False, "error", "file is empty")
         return False
-    _add(results, "file", True, "detail", f"{size/1e6:.1f} MB")
+    _add(results, "file", True, detail=f"{size/1e6:.1f} MB")
     return True
 
 

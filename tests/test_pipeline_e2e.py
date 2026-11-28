@@ -155,9 +155,12 @@ def test_full_pipeline_and_idempotence(env):
     assert len(jobman.all_jobs(A.JOBS_DIR)) == 1
 
 
-def test_human_review_flow(env, monkeypatch):
-    """审核发现 high 级问题 → 停在 review；人工批准后 → ready。"""
+def test_human_review_flow(env, monkeypatch, capsys):
+    """审核发现 high 级问题 → 停在 review；再跑不会重审，也不会当成做完。"""
+    calls = {"n": 0}
+
     def flagged_review(api_key, doc, model=None):
+        calls["n"] += 1
         return {"status": "flagged",
                 "issues": [{"section": 0, "severity": "high",
                             "issue": "wrong year", "suggestion": "fix",
@@ -171,6 +174,21 @@ def test_human_review_flow(env, monkeypatch):
     store = Store(str(A.DATA_DIR / "topics.db"))
     assert store.topic_row("Test Topic")["status"] == "review"
     assert not j.upload_info.exists()                # 未过审不出上传包
+    assert calls["n"] == 1
+
+    # 再跑：不能返回 0（那会被当成“没事可做”），也不能再打审核模型
+    assert A.run(check_services=False) == 2
+    assert A.run(1, check_services=False) == 2
+    assert calls["n"] == 1
+    assert store.topic_row("Test Topic")["status"] == "review"
+    assert not j.upload_info.exists()
+    assert len(jobman.all_jobs(A.JOBS_DIR)) == 1
+
+    # 只查看，不裁决
+    assert A.cmd_review_job(j.dir.name, None) == 0
+    viewed = capsys.readouterr().out
+    assert "wrong year" in viewed and "No decision" in viewed
+    assert store.topic_row("Test Topic")["status"] == "review"
 
     # 人工批准 → package 补完 → ready
     rc = A.cmd_review_job(j.dir.name, approve=True)
@@ -184,3 +202,27 @@ def test_human_review_flow(env, monkeypatch):
     assert "IG_CAPTION:" in info and "TAGS:" in info
     assert "Pexels #100 by Test Author" in info
     assert "used 0.0s-" in info            # 片段区间来自 clips 阶段的溯源数据
+
+
+def test_resume_after_package_failure_does_not_rereview(env, monkeypatch):
+    """审核已通过、打包前崩溃：续跑必须接着打包，不能把 pass 再送给模型。"""
+    rc = A.run(check_services=False)
+    assert rc == 0
+    jobs = jobman.all_jobs(A.JOBS_DIR)
+    assert len(jobs) == 1
+    j = jobs[0]
+    reloaded = jobman.load_job(A.JOBS_DIR, j.dir.name)
+    assert A.stored_review_decision(reloaded.manifest) == "ready"
+    reloaded.manifest.stage_fail("package", "simulated crash before upload package")
+    j.upload_info.unlink()
+    store = Store(str(A.DATA_DIR / "topics.db"))
+    store.mark_generating("Test Topic")
+
+    def boom(*_a, **_k):
+        raise AssertionError("review must not run again after a passed review")
+    monkeypatch.setattr(A.review_mod, "run_review", boom)
+
+    assert A.run(check_services=False) == 0
+    assert j.upload_info.is_file()
+    assert store.topic_row("Test Topic")["status"] == "ready"
+    assert len(jobman.all_jobs(A.JOBS_DIR)) == 1
