@@ -55,7 +55,7 @@ pending → generating → review → ready → published
 
 | 依赖 | 位置 | 缺失时行为 |
 | --- | --- | --- |
-| CosyVoice2 环境 | `../cosyvoice`（.venv + synth_cli.py + 模型） | 降级 edge → Piper |
+| CosyVoice2 环境 | `../cosyvoice`（.venv + synth_cli.py + 模型）。Windows 解释器是 `.venv/Scripts/python.exe`，Linux/macOS 是 `.venv/bin/python` | 降级 edge → Piper |
 | Piper 英文模型 | `../tts_models/en_US-ryan-medium.onnx` | 降级 SAPI（默认禁用→停线） |
 
 ## 使用
@@ -66,7 +66,7 @@ cp .env.example .env        # 填 ZHIPU_API_KEY / PEXELS_API_KEY
 python autopost.py doctor   # 一键体检：启动检查 + TTS 链路真实探测（不耗额度）
 python autopost.py          # 产出一期（自动选题、跳过已完成、断点续跑）
 python autopost.py 3        # 指定主题序号
-python autopost.py 3 --redo # 重置该选题重新制作
+python autopost.py 3 --redo # 重置失败计数并接着制作（人工审核中的选题不会被绕过）
 python autopost.py status   # 选题与任务状态总览
 ```
 
@@ -77,15 +77,20 @@ AI 审核给出 flagged（无论是否附带问题清单）或发现确定性问
 一律 fail-closed 等待重试，绝不放行：
 
 ```bash
-python autopost.py review-job <job_id>            # 查看问题清单
+python autopost.py review-job <job_id>            # 只查看问题清单（不裁决）
 python autopost.py review-job <job_id> --approve  # 人工确认没问题 → ready
-python autopost.py review-job <job_id> --reject   # 打回 → failed
+python autopost.py review-job <job_id> --reject   # 打回 → failed（该任务不再续跑）
 ```
+
+选题停在 `review` 时再跑 `python autopost.py`（或指定同一个序号）不会新开一期，
+退出码是 2，日志里带有上面的 `review-job` 命令。`--redo` 不能绕过这次人工审核。
+人工打回之后，失败次数未超限会自动重领并**新开一条任务**；超限后用
+`python autopost.py <序号> --redo` 重置并重新制作。
 
 ### 人工上传后回写
 
 ```bash
-python autopost.py mark-published 3
+python autopost.py mark-published 3   # 仅限已经 ready 的选题
 ```
 
 ## 常见问题排查
@@ -96,8 +101,10 @@ python autopost.py mark-published 3
 | `another instance is running` | 锁由操作系统内核管理，**不需要也不要删除锁文件**；用任务管理器确认无 python 生产进程后直接重跑即可。锁文件头部记录持有人 pid/host 供诊断 |
 | `no usable footage ... (ladder exhausted)` | 该段取材词太偏，改 `script.json` 里对应 `video_query` 后重跑 |
 | `review channel unavailable` / `review response rejected` | 审核通道故障或响应不合法，文件已保留，下次运行自动重试（fail-closed，不会放行） |
+| 退出码 2，日志写着 waiting for human review | 选题停在人工审核。用日志里的 `review-job` 查看或裁决，不要删任务目录 |
 | `QC failed` | 看 manifest 的 `qc_results`；坏片已拦截不会进 upload_info |
-| 配音后端全部失败（质量闸门停线） | 跑 `python autopost.py doctor` 看哪一级可用；edge 封堵期间由 cosyvoice2/piper 自动接管 |
+| 配音后端全部失败（质量闸门停线） | 跑 `python autopost.py doctor` 看哪一级可用；edge 封堵期间由 cosyvoice2/piper 自动接管。三路都不可用时 doctor 直接以退出码 1 结束，不会提示可以开工 |
+| `topic index ... out of range` | 序号从 1 开始。`0` 不是“最后一条” |
 
 ## 测试
 

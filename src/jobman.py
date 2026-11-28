@@ -204,12 +204,21 @@ def find_resumable(jobs_root, topic: str, config_hash: str) -> Job | None:
     """同选题 + 同配置指纹、且尚未打包完成的任务 → 断点续跑对象。
 
     打包完成（package done）的任务不续跑 —— 选题状态机已把它标 ready。
+    人工打回（review failed 且 retryable 为 false）的任务也不续跑：
+    否则下一次领取会重新审核同一条成片，模型一旦给 pass 就把人的否决盖掉。
+    通道故障（retryable 默认 true）仍然从失败阶段续跑。
     """
     for job in all_jobs(jobs_root):
         mf = job.manifest.data
-        if (mf.get("topic") == topic and mf.get("config_hash") == config_hash
-                and mf.get("stages", {}).get("package", {}).get("status") != "done"):
-            return job
+        if mf.get("topic") != topic or mf.get("config_hash") != config_hash:
+            continue
+        stages = mf.get("stages") or {}
+        if stages.get("package", {}).get("status") == "done":
+            continue
+        review = stages.get("review") or {}
+        if review.get("status") == "failed" and review.get("retryable") is False:
+            continue
+        return job
     return None
 
 

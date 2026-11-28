@@ -169,12 +169,13 @@ class Store:
             (FAILED, stage, reason[:2000], _now(), topic))
         self.conn.commit()
 
-    def reset_topic(self, topic: str):
-        """--redo：回到 pending 并清零重试计数。"""
-        self.conn.execute(
+    def reset_topic(self, topic: str) -> bool:
+        """--redo：回到 pending 并清零重试计数。没有这一行时返回 False。"""
+        cur = self.conn.execute(
             "UPDATE topics SET status=?, fail_stage='', fail_reason='', retries=0, "
             "updated_at=? WHERE topic=?", (PENDING, _now(), topic))
         self.conn.commit()
+        return cur.rowcount == 1
 
     def pending_topics(self, all_topics: list, max_retries: int = 3) -> list:
         """候选池：未做过、且失败未超上限的选题（失败选题允许重试，不永久占用）。"""
